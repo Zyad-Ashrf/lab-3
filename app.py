@@ -1,273 +1,502 @@
 from flask import Flask, jsonify, request
+from flask_sqlalchemy import SQLAlchemy
+from flask_bcrypt import Bcrypt
+from flask_jwt_extended import (
+    JWTManager,
+    create_access_token,
+    jwt_required,
+    get_jwt_identity
+)
 from flask_cors import CORS
-from db import db
-from models import User, Post, Comment
-import os
+from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from sqlalchemy import create_engine
-from sqlalchemy.exc import OperationalError
+import os
 
 load_dotenv()
 
 app = Flask(__name__)
 CORS(app)
 
-def get_database_uri():
-    database_url = os.getenv('DATABASE_URL')
-    if not database_url:
-        return 'sqlite:///blog.db'
-    if database_url.startswith('postgresql://') or database_url.startswith('postgres://'):
-        try:
-            engine = create_engine(database_url)
-            with engine.connect():
-                pass
-            return database_url
-        except OperationalError:
-            print("PostgreSQL is unavailable; falling back to SQLite.")
-            return 'sqlite:///blog.db'
-    return database_url
+# =========================
+# CONFIG
+# =========================
 
-def load_config(app):
-    app.config['SQLALCHEMY_DATABASE_URI'] = get_database_uri()
-    app.config['SECRET_KEY'] = os.getenv('SECRET_KEY')
+app.config['SQLALCHEMY_DATABASE_URI'] = os.getenv(
+    'DATABASE_URL',
+    'sqlite:///blog.db'
+)
 
-load_config(app)
+app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
+app.config['JWT_SECRET_KEY'] = os.getenv('JWT_SECRET_KEY', 'super-secret-key')
+app.config['JWT_ACCESS_TOKEN_EXPIRES'] = timedelta(days=1)
 
-db.init_app(app)
+db = SQLAlchemy(app)
+bcrypt = Bcrypt(app)
+jwt = JWTManager(app)
 
-@app.route('/', methods=['GET'])
-def index():
-    return jsonify({'message': 'Welcome to the Blog API'})
+# =========================
+# MODELS
+# =========================
 
-@app.route('/posts', methods=['GET'])
-def posts():
-    posts = Post.query.all()
-    return jsonify([{
-        'id': post.id,
-        'title': post.title,
-        'content': post.content,
-        'author': post.author.username,
-        'comments': [{
-            'id': comment.id,
-            'content': comment.content,
-            'author': User.query.get(comment.user_id).username
-        } for comment in post.comments]
-    } for post in posts
-    ])
+class User(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+
+    username = db.Column(
+        db.String(80),
+        unique=True,
+        nullable=False
+    )
+
+    email = db.Column(
+        db.String(120),
+        unique=True,
+        nullable=False
+    )
+
+    password = db.Column(
+        db.String(255),
+        nullable=False
+    )
+
+    created_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow
+    )
+
+    posts = db.relationship(
+        'Post',
+        backref='author',
+        cascade='all, delete',
+        lazy=True
+    )
+
+    comments = db.relationship(
+        'Comment',
+        backref='author',
+        cascade='all, delete',
+        lazy=True
+    )
+
+
+class Post(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+
+    title = db.Column(
+        db.String(200),
+        nullable=False
+    )
+
+    content = db.Column(
+        db.Text,
+        nullable=False
+    )
+
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('user.id'),
+        nullable=False
+    )
+
+    created_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow
+    )
+
+    updated_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow,
+        onupdate=datetime.utcnow
+    )
+
+    comments = db.relationship(
+        'Comment',
+        backref='post',
+        cascade='all, delete',
+        lazy=True
+    )
+
+
+class Comment(db.Model):
+    id = db.Column(db.Integer, primary_key=True)
+
+    content = db.Column(
+        db.Text,
+        nullable=False
+    )
+
+    user_id = db.Column(
+        db.Integer,
+        db.ForeignKey('user.id'),
+        nullable=False
+    )
+
+    post_id = db.Column(
+        db.Integer,
+        db.ForeignKey('post.id'),
+        nullable=False
+    )
+
+    created_at = db.Column(
+        db.DateTime,
+        default=datetime.utcnow
+    )
+
+# =========================
+# HELPERS
+# =========================
+
+def success_response(message, data=None, status_code=200):
+    return jsonify({
+        'success': True,
+        'message': message,
+        'data': data
+    }), status_code
+
+
+def error_response(message, status_code=400):
+    return jsonify({
+        'success': False,
+        'message': message
+    }), status_code
+
+# =========================
+# HOME
+# =========================
+
+@app.route('/')
+def home():
+    return success_response('Welcome to Blog API')
+
+# =========================
+# AUTH
+# =========================
+
+@app.route('/register', methods=['POST'])
+def register():
+
+    data = request.get_json()
+
+    username = data.get('username')
+    email = data.get('email')
+    password = data.get('password')
+
+    if not username or not email or not password:
+        return error_response('All fields are required')
+
+    if User.query.filter_by(username=username).first():
+        return error_response('Username already exists')
+
+    if User.query.filter_by(email=email).first():
+        return error_response('Email already exists')
+
+    hashed_password = bcrypt.generate_password_hash(password).decode('utf-8')
+
+    user = User(
+        username=username,
+        email=email,
+        password=hashed_password
+    )
+
+    db.session.add(user)
+    db.session.commit()
+
+    return success_response(
+        'User created successfully',
+        {
+            'user_id': user.id
+        },
+        201
+    )
+
+
+@app.route('/login', methods=['POST'])
+def login():
+
+    data = request.get_json()
+
+    email = data.get('email')
+    password = data.get('password')
+
+    if not email or not password:
+        return error_response('Email and password are required')
+
+    user = User.query.filter_by(email=email).first()
+
+    if not user:
+        return error_response('Invalid credentials', 401)
+
+    if not bcrypt.check_password_hash(user.password, password):
+        return error_response('Invalid credentials', 401)
+
+    access_token = create_access_token(identity=str(user.id))
+
+    return success_response(
+        'Login successful',
+        {
+            'token': access_token
+        }
+    )
+
+# =========================
+# POSTS
+# =========================
 
 @app.route('/posts', methods=['POST'])
+@jwt_required()
 def create_post():
+
+    current_user_id = get_jwt_identity()
+
     data = request.get_json()
-    user = User.query.filter_by(username=data['username']).first()
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    post = Post(title=data['title'], content=data['content'], author=user)
+
+    title = data.get('title')
+    content = data.get('content')
+
+    if not title or not content:
+        return error_response('Title and content are required')
+
+    post = Post(
+        title=title,
+        content=content,
+        user_id=current_user_id
+    )
+
     db.session.add(post)
     db.session.commit()
-    return jsonify({'message': 'Post created successfully', 'post_id': post.id}), 201
 
-@app.route('/posts/<int:post_id>/comments', methods=['POST'])
-def create_comment(post_id):
-    data = request.get_json()
-    post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    user = User.query.filter_by(username=data['username']).first()
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    comment = Comment(content=data['content'], post=post, author=user)
-    db.session.add(comment)
-    db.session.commit()
-    return jsonify({'message': 'Comment added successfully', 'comment_id': comment.id}), 201
+    return success_response(
+        'Post created successfully',
+        {
+            'post_id': post.id
+        },
+        201
+    )
 
-@app.route('/posts/<int:post_id>/comments', methods=['GET'])
-def get_comments(post_id):
-    post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    return jsonify([{
-        'id': comment.id,
-        'content': comment.content,
-        'author': User.query.get(comment.user_id).username
-    } for comment in post.comments])
+
+@app.route('/posts', methods=['GET'])
+def get_posts():
+
+    page = request.args.get('page', 1, type=int)
+    per_page = request.args.get('per_page', 5, type=int)
+
+    posts = Post.query.paginate(
+        page=page,
+        per_page=per_page,
+        error_out=False
+    )
+
+    result = []
+
+    for post in posts.items:
+
+        result.append({
+            'id': post.id,
+            'title': post.title,
+            'content': post.content,
+            'author': post.author.username,
+            'created_at': post.created_at,
+            'comments': [
+                {
+                    'id': comment.id,
+                    'content': comment.content,
+                    'author': comment.author.username
+                }
+                for comment in post.comments
+            ]
+        })
+
+    return success_response(
+        'Posts fetched successfully',
+        {
+            'posts': result,
+            'total_pages': posts.pages,
+            'current_page': posts.page
+        }
+    )
 
 
 @app.route('/posts/<int:post_id>', methods=['GET'])
 def get_post(post_id):
+
     post = Post.query.get(post_id)
+
     if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    return jsonify({
-        'id': post.id,
-        'title': post.title,
-        'content': post.content,
-        'author': post.author.username,
-        'comments': [{
-            'id': comment.id,
-            'content': comment.content,
-            'author': User.query.get(comment.user_id).username
-        } for comment in post.comments]
-    })
+        return error_response('Post not found', 404)
+
+    return success_response(
+        'Post fetched successfully',
+        {
+            'id': post.id,
+            'title': post.title,
+            'content': post.content,
+            'author': post.author.username,
+            'comments': [
+                {
+                    'id': comment.id,
+                    'content': comment.content,
+                    'author': comment.author.username
+                }
+                for comment in post.comments
+            ]
+        }
+    )
+
 
 @app.route('/posts/<int:post_id>', methods=['PUT'])
+@jwt_required()
 def update_post(post_id):
-    post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    data = request.get_json()
-    post.title = data['title']
-    post.content = data['content']
-    db.session.commit()
-    return jsonify({'message': 'Post updated successfully'})
 
-@app.route('/posts/<int:post_id>/comments/<int:comment_id>', methods=['PUT'])
-def update_comment(post_id, comment_id):
-    post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    comment = Comment.query.get(comment_id)
-    if not comment or comment.post_id != post_id:
-        return jsonify({'error': 'Comment not found'}), 404
-    data = request.get_json()
-    comment.content = data['content']
-    db.session.commit()
-    return jsonify({'message': 'Comment updated successfully'})
+    current_user_id = int(get_jwt_identity())
 
-@app.route('/posts/<int:post_id>', methods=['PATCH'])
-def patch_post(post_id):
     post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    data = request.get_json()
-    if 'title' in data:
-        post.title = data['title']
-    if 'content' in data:
-        post.content = data['content']
-    db.session.commit()
-    return jsonify({'message': 'Post updated successfully'})
 
-@app.route('/posts/<int:post_id>/comments/<int:comment_id>', methods=['PATCH'])
-def patch_comment(post_id, comment_id):
-    post = Post.query.get(post_id)
     if not post:
-        return jsonify({'error': 'Post not found'}), 404
-    comment = Comment.query.get(comment_id)
-    if not comment or comment.post_id != post_id:
-        return jsonify({'error': 'Comment not found'}), 404
+        return error_response('Post not found', 404)
+
+    if post.user_id != current_user_id:
+        return error_response('Unauthorized', 403)
+
     data = request.get_json()
-    if 'content' in data:
-        comment.content = data['content']
+
+    post.title = data.get('title', post.title)
+    post.content = data.get('content', post.content)
+
     db.session.commit()
-    return jsonify({'message': 'Comment updated successfully'})
+
+    return success_response('Post updated successfully')
 
 
 @app.route('/posts/<int:post_id>', methods=['DELETE'])
+@jwt_required()
 def delete_post(post_id):
+
+    current_user_id = int(get_jwt_identity())
+
     post = Post.query.get(post_id)
+
     if not post:
-        return jsonify({'error': 'Post not found'}), 404
+        return error_response('Post not found', 404)
+
+    if post.user_id != current_user_id:
+        return error_response('Unauthorized', 403)
+
     db.session.delete(post)
     db.session.commit()
-    return jsonify({'message': 'Post deleted successfully'}), 200
+
+    return success_response('Post deleted successfully')
+
+# =========================
+# COMMENTS
+# =========================
+
+@app.route('/posts/<int:post_id>/comments', methods=['POST'])
+@jwt_required()
+def create_comment(post_id):
+
+    current_user_id = int(get_jwt_identity())
+
+    post = Post.query.get(post_id)
+
+    if not post:
+        return error_response('Post not found', 404)
+
+    data = request.get_json()
+
+    content = data.get('content')
+
+    if not content:
+        return error_response('Content is required')
+
+    comment = Comment(
+        content=content,
+        user_id=current_user_id,
+        post_id=post_id
+    )
+
+    db.session.add(comment)
+    db.session.commit()
+
+    return success_response(
+        'Comment added successfully',
+        {
+            'comment_id': comment.id
+        },
+        201
+    )
+
 
 @app.route('/posts/<int:post_id>/comments/<int:comment_id>', methods=['DELETE'])
+@jwt_required()
 def delete_comment(post_id, comment_id):
-    post = Post.query.get(post_id)
-    if not post:
-        return jsonify({'error': 'Post not found'}), 404
+
+    current_user_id = int(get_jwt_identity())
+
     comment = Comment.query.get(comment_id)
+
     if not comment or comment.post_id != post_id:
-        return jsonify({'error': 'Comment not found'}), 404
+        return error_response('Comment not found', 404)
+
+    if comment.user_id != current_user_id:
+        return error_response('Unauthorized', 403)
+
     db.session.delete(comment)
     db.session.commit()
-    return jsonify({'message': 'Comment deleted successfully'}), 200
 
-# user routes
-@app.route('/users', methods=['GET'])
-def users():
-    users = User.query.all()
-    return jsonify([{
-        'id': user.id,
-        'username': user.username,
-        'email': user.email,
-        'posts': [{
+    return success_response('Comment deleted successfully')
+
+# =========================
+# SEARCH
+# =========================
+
+@app.route('/posts/search')
+def search_posts():
+
+    keyword = request.args.get('title')
+
+    if not keyword:
+        return error_response('Search keyword is required')
+
+    posts = Post.query.filter(
+        Post.title.ilike(f'%{keyword}%')
+    ).all()
+
+    result = []
+
+    for post in posts:
+        result.append({
             'id': post.id,
             'title': post.title,
             'content': post.content
-        } for post in user.posts]
-    } for user in users])
+        })
+
+    return success_response(
+        'Search completed',
+        result
+    )
+
+# =========================
+# ERROR HANDLERS
+# =========================
+
+@app.errorhandler(404)
+def not_found(error):
+    return error_response('Route not found', 404)
 
 
-@app.route('/users', methods=['POST'])
-def create_user():
-    data = request.get_json()
-    if User.query.filter_by(username=data['username']).first():
-        return jsonify({'error': 'Username already exists'}), 400
-    if User.query.filter_by(email=data['email']).first():
-        return jsonify({'error': 'Email already exists'}), 400
-    user = User(username=data['username'], email=data['email'], password=data['password'])
-    db.session.add(user)
-    db.session.commit()
-    return jsonify({'message': 'User created successfully', 'user_id': user.id}), 201
+@app.errorhandler(500)
+def internal_error(error):
+    return error_response('Internal server error', 500)
 
-@app.route('/users/<int:user_id>', methods=['GET'])
-def get_user(user_id):
-    user = User.query.get(user_id)
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    return jsonify({
-        'id': user.id,
-        'username': user.username,
-        'email': user.email,
-        'posts': [{
-            'id': post.id,
-            'title': post.title,
-            'content': post.content
-        } for post in user.posts]
-    })
+# =========================
+# CREATE DATABASE
+# =========================
 
-@app.route('/users/<int:user_id>', methods=['PUT'])
-def update_user(user_id):
-    user = User.query.get(user_id)
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    data = request.get_json()
-    user.username = data['username']
-    user.email = data['email']
-    user.password = data['password']
-    db.session.commit()
-    return jsonify({'message': 'User updated successfully'})
+with app.app_context():
+    db.create_all()
 
-@app.route('/users/<int:user_id>', methods=['PATCH'])
-def patch_user(user_id):
-    user = User.query.get(user_id)
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    data = request.get_json()
-    if 'username' in data:
-        user.username = data['username']
-    if 'email' in data:
-        user.email = data['email']
-    if 'password' in data:
-        user.password = data['password']
-    db.session.commit()
-    return jsonify({'message': 'User updated successfully'})
-
-@app.route('/users/<int:user_id>', methods=['DELETE'])
-def delete_user(user_id):
-    user = User.query.get(user_id)
-    if not user:
-        return jsonify({'error': 'User not found'}), 404
-    db.session.delete(user)
-    db.session.commit()
-    return jsonify({'message': 'User deleted successfully'}), 200
-
-def create_app():
-    with app.app_context():
-        db.create_all()
-    return app
-
-create_app()
+# =========================
+# RUN
+# =========================
 
 if __name__ == '__main__':
     app.run(debug=True)
